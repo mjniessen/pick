@@ -1,0 +1,180 @@
+name: Linux release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+# Only the publishing job receives write access.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Match the toolchain used to test this project and keep releases reproducible.
+  RUST_VERSION: '1.85.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Native checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
+      - name: Formatting
+        run: cargo "+$RUST_VERSION" fmt --all -- --check
+      - name: Lint
+        run: cargo "+$RUST_VERSION" clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo "+$RUST_VERSION" test --locked --all-targets --all-features
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          # 64-bit x86
+          - x86_64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+          # 32-bit x86, including older Pentium-class CPUs
+          - i686-unknown-linux-gnu
+          - i686-unknown-linux-musl
+          - i586-unknown-linux-gnu
+          - i586-unknown-linux-musl
+          # ARMv6: Raspberry Pi 1, Zero and Zero W (32-bit hard-float)
+          - arm-unknown-linux-gnueabihf
+          - arm-unknown-linux-musleabihf
+          # ARMv7: Raspberry Pi 2 and later using a 32-bit userspace
+          - armv7-unknown-linux-gnueabihf
+          - armv7-unknown-linux-musleabihf
+          # AArch64: Pi 3/4/5, Zero 2 W and other 64-bit ARM Linux systems
+          - aarch64-unknown-linux-gnu
+          - aarch64-unknown-linux-musl
+    env:
+      TARGET: ${{ matrix.target }}
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust and target
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" "$TARGET"
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross@0.2.5
+      - name: Check target unit tests
+        # Native integration tests already ran above. Cross runs the unit tests
+        # with its target-specific container/runner without spawning foreign CLI children.
+        run: cross "+$RUST_VERSION" test --locked --release --target "$TARGET" --bin pick
+      - name: Build optimized binary
+        run: cross "+$RUST_VERSION" build --locked --release --target "$TARGET" --bin pick
+      - name: Verify architecture and musl linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/release/pick"
+          test -s "$binary"
+          elf_header=$(readelf -h "$binary")
+          printf '%s\n' "$elf_header"
+          case "$TARGET" in
+            x86_64-*)  expected='Advanced Micro Devices X86-64' ;;
+            i586-*|i686-*) expected='Intel 80386' ;;
+            aarch64-*) expected='AArch64' ;;
+            arm-*|armv7-*) expected='ARM' ;;
+            *) echo "Unexpected target: $TARGET" >&2; exit 1 ;;
+          esac
+          actual=$(awk -F: '/Machine:/ {sub(/^[[:space:]]+/, "", $2); print $2}' <<< "$elf_header")
+          test "$actual" = "$expected"
+          if [[ "$TARGET" == *musl* ]]; then
+            headers=$(readelf --wide --program-headers "$binary")
+            dynamic=$(readelf --wide --dynamic "$binary")
+            if grep -qE '[[:space:]]INTERP[[:space:]]|^[[:space:]]*INTERP[[:space:]]' <<< "$headers" || grep -q '(NEEDED)' <<< "$dynamic"; then
+              echo "Expected a standalone statically linked musl binary" >&2
+              exit 1
+            fi
+          else
+            # Report required GLIBC versions for compatibility diagnostics.
+            readelf --version-info "$binary"
+          fi
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staging dist
+          install -m 0755 "target/$TARGET/release/pick" staging/pick
+          install -m 0644 README.md staging/README.md
+          tar -czf "dist/pick-$TARGET.tar.gz" -C staging pick README.md
+          tar -tzf "dist/pick-$TARGET.tar.gz"
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pick-${{ matrix.target }}
+          path: dist/pick-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    # Manual runs on a branch produce artifacts only, never a release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download all target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pick-*
+          path: dist
+          merge-multiple: true
+      - name: Create checksums and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd dist
+          archives=(pick-*.tar.gz)
+          if [[ "${#archives[@]}" -ne 12 ]]; then
+            echo "Expected 12 target archives, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          assets=("${archives[@]}" SHA256SUMS)
+          if gh release view "$TAG" --json assets --jq '.assets[].name' > existing-assets.txt 2>/dev/null; then
+            # Support releases created in the UI, but never silently overwrite assets.
+            for asset in "${assets[@]}"; do
+              if grep -Fxq -- "$asset" existing-assets.txt; then
+                echo "Release $TAG already contains $asset; refusing to overwrite" >&2
+                exit 1
+              fi
+            done
+            gh release upload "$TAG" "${assets[@]}"
+          else
+            flags=()
+            if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$TAG" --verify-tag --generate-notes --title "pick $TAG" "${flags[@]}" "${assets[@]}"
+          fi

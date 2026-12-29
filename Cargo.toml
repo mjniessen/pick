@@ -1,7 +1,8 @@
 [package]
 name = "pick"
-version = "0.2.1"
-edition = "2021"
+version = "0.2.2"
+edition = "2024"
+rust-version = "1.85"
 authors = ["Maurice J Niessen <info@mjniessen.com>"]
 description = "Picks one or more random lines of given ones."
 documentation = "https://mjniessen.com/pick"
@@ -10,9 +11,7 @@ documentation = "https://mjniessen.com/pick"
 
 [dependencies]
 rand = "0.8.5"
-bytecount = "0.6.7"
 clap = { version = "4.4.11", features = ["cargo", "unicode"] }
-atty = "0.2.14"
 
 [profile.release]
 strip = true      # Automatically strip symbols from binary
